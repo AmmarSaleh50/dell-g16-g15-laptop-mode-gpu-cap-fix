@@ -85,13 +85,17 @@ directly, which is what this tool does.
 
 ## Is it safe?
 
+See [trusted Windows loading paths and validation](LOADING.md) for the DLL and
+diagnostic-executable lookup restrictions. These restrictions do not determine
+whether an individual platform power limit is safe to override.
+
 Everything the tool does runs through `nvapi64.dll`, NVIDIA's own signed library (the same one the
 control panel uses), as a normal user. It asks the driver for a single power-state change, and that
 is the whole operation. In more detail:
 
 - It loads **no kernel driver**, so Secure Boot and driver signing stay exactly as they were.
-- It **reads** the driver-store DLLs to find the right call but modifies none of them, and leaves
-  the BIOS and firmware alone.
+- It uses a fixed private NVAPI interface ID without modifying driver DLLs,
+  the BIOS, or firmware. Compatibility must be checked against the installed driver.
 - It talks only to the display driver, stays out of every other process, and opens no network
   connection.
 - The one thing that changes on your machine is the GPU's power state.

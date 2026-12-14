@@ -18,10 +18,31 @@
 //           gpu-uncap.exe -w         watch: restore whenever the limit drops (polls NVML every 0.5 s)
 //           gpu-uncap.exe -r         read the limit only, change nothing
 //           gpu-uncap.exe -n IDX     send index IDX instead (0..3 step down, anything else = full power)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
+
+// Resolve only inside the OS system directory; never search CWD, the application
+// directory or PATH for NVIDIA libraries or the diagnostic executable.
+static int system_path(const wchar_t *name, wchar_t *path, unsigned int count) {
+  UINT n = GetSystemDirectoryW(path, count);
+  size_t extra = wcslen(name);
+  if (!n || n >= count || extra + 2 > count - n) return 0;
+  path[n++] = L'\\';
+  memcpy(path + n, name, (extra + 1) * sizeof(wchar_t));
+  return 1;
+}
+
+static HMODULE load_system_library(const wchar_t *name) {
+  wchar_t path[MAX_PATH];
+  if (!system_path(name, path, MAX_PATH)) return NULL;
+  return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
 
 #define ID_INITIALIZE    0x0150E828u
 #define ID_ENUM_GPUS     0xE5AC921Fu
@@ -42,9 +63,9 @@ static PFN_NAME pName;
 static PFN_AUX  pAux;
 
 static int nvapi_load(void) {
-  HMODULE m = LoadLibraryW(L"nvapi64.dll");
+  HMODULE m = load_system_library(L"nvapi64.dll");
   if (!m) return 0;
-  PFN_QI qi = (PFN_QI)GetProcAddress(m, "nvapi_QueryInterface");
+  PFN_QI qi = (PFN_QI)(void *)GetProcAddress(m, "nvapi_QueryInterface");
   if (!qi) return 0;
   PFN_INIT init = (PFN_INIT)qi(ID_INITIALIZE);
   pEnum = (PFN_ENUM)qi(ID_ENUM_GPUS);
@@ -63,13 +84,17 @@ static PFN_NVML_LIMIT pNvmlLimit;
 static void *nvmlDev;
 
 static int nvml_load(void) {
-  HMODULE m = LoadLibraryW(L"nvml.dll");
+  HMODULE m = load_system_library(L"nvml.dll");
   if (!m) return 0;
-  PFN_NVML_INIT init = (PFN_NVML_INIT)GetProcAddress(m, "nvmlInit_v2");
-  PFN_NVML_HANDLE handle = (PFN_NVML_HANDLE)GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2");
-  pNvmlLimit = (PFN_NVML_LIMIT)GetProcAddress(m, "nvmlDeviceGetEnforcedPowerLimit");
-  if (!init || !handle || !pNvmlLimit) return 0;
-  return init() == 0 && handle(0, &nvmlDev) == 0;
+  PFN_NVML_INIT init = (PFN_NVML_INIT)(void *)GetProcAddress(m, "nvmlInit_v2");
+  PFN_NVML_HANDLE handle = (PFN_NVML_HANDLE)(void *)GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2");
+  PFN_NVML_LIMIT limit = (PFN_NVML_LIMIT)(void *)GetProcAddress(m, "nvmlDeviceGetEnforcedPowerLimit");
+  void *device = NULL;
+  if (!init || !handle || !limit) return 0;
+  if (init() != 0 || handle(0, &device) != 0 || !device) return 0;
+  nvmlDev = device;
+  pNvmlLimit = limit; // Publish only after initialization and handle lookup succeed.
+  return 1;
 }
 
 static double limit_smi(void);
@@ -82,12 +107,42 @@ static double limit_w(void) {
 }
 
 static double limit_smi(void) {
-  FILE *f = _popen("nvidia-smi --query-gpu=enforced.power.limit --format=csv,noheader,nounits 2>nul", "r");
-  if (!f) return 0;
-  char line[64] = { 0 };
-  double v = fgets(line, sizeof line, f) ? atof(line) : 0;
-  _pclose(f);
-  return v;
+  wchar_t exe[MAX_PATH], command[MAX_PATH + 128], directory[MAX_PATH];
+  if (!system_path(L"nvidia-smi.exe", exe, MAX_PATH)) return 0;
+  UINT n = GetSystemDirectoryW(directory, MAX_PATH);
+  if (!n || n >= MAX_PATH) return 0;
+  int written = swprintf(command, sizeof(command) / sizeof(command[0]),
+      L"\"%ls\" --query-gpu=enforced.power.limit --format=csv,noheader,nounits", exe);
+  if (written < 0) return 0;
+  SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+  HANDLE read_pipe = NULL, write_pipe = NULL;
+  if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) return 0;
+  if (!SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0)) {
+    CloseHandle(read_pipe); CloseHandle(write_pipe); return 0;
+  }
+  STARTUPINFOW si = { 0 };
+  PROCESS_INFORMATION pi = { 0 };
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = write_pipe;
+  si.hStdError = write_pipe;
+  si.hStdInput = NULL;
+  // Explicit application path: no shell, COMSPEC, PATH or CWD executable lookup.
+  BOOL started = CreateProcessW(exe, command, NULL, NULL, TRUE,
+      CREATE_NO_WINDOW, NULL, directory, &si, &pi);
+  CloseHandle(write_pipe);
+  if (!started) { CloseHandle(read_pipe); return 0; }
+  DWORD wait = WaitForSingleObject(pi.hProcess, 10000), code = 1;
+  if (wait != WAIT_OBJECT_0) {
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 1000);
+  } else GetExitCodeProcess(pi.hProcess, &code);
+  char line[512] = { 0 };
+  DWORD bytes = 0;
+  int ok = wait == WAIT_OBJECT_0 && code == 0 &&
+      ReadFile(read_pipe, line, sizeof(line) - 1, &bytes, NULL) && bytes > 0;
+  CloseHandle(read_pipe); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+  return ok ? atof(line) : 0;
 }
 
 // Send the aux power index to every NVIDIA GPU; returns how many accepted it.
@@ -116,6 +171,10 @@ static const char *now_hms(void) {
 }
 
 int main(int argc, char **argv) {
+  if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+    fprintf(stderr, "Could not restrict DLL search to System32 (%lu)\n", GetLastError());
+    return 1;
+  }
   unsigned int idx = FULL_POWER_IDX;
   int watch = 0, interval_ms = 500, quiet = 0, readonly = 0;
   double floor_w = 100.0;
